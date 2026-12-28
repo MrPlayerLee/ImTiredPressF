@@ -48,6 +48,14 @@ namespace TransportTest
         {
             std::lock_guard<std::mutex> lock(gate); received.clear();
         }
+        {
+            FocusController controller(transport);
+            Check(controller.Begin(target,true),"production first pulse");
+            controller.Stop();
+            std::lock_guard<std::mutex> lock(gate);
+            Check(received==std::vector<UINT>{WM_KEYDOWN,WM_KEYUP},"first F has no synthetic focus messages");
+            received.clear();
+        }
         Check(transport.Notify(target,true),"real activation message delivery");
         Check(transport.Key(target,true),"real key-down delivery");
         Check(transport.Key(target,false),"real key-up delivery");

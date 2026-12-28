@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <commctrl.h>
 #include "../core/DialogueDetection.h"
+#include "../core/DialogueProgress.h"
 
 namespace
 {
@@ -38,6 +39,25 @@ int main()
 {
     {
         using namespace DialogueDetection;
+        Progress progress;
+        cv::Mat scene(720,1280,CV_8UC1,cv::Scalar(40));
+        Check(!progress.Unchanged(scene),"no stale state on first frame");
+        Check(progress.Unchanged(scene),"blank but stable subtitle band");
+        cv::putText(scene,"Dialogue one",{460,610},cv::FONT_HERSHEY_SIMPLEX,1.4,cv::Scalar(255),3);
+        Check(!progress.Unchanged(scene),"new text uses plain input");
+        scene.rowRange(0,400).setTo(180);
+        Check(progress.Unchanged(scene),"motion outside subtitles ignored");
+        cv::putText(scene,"Line two",{510,650},cv::FONT_HERSHEY_SIMPLEX,1.4,cv::Scalar(255),3);
+        Check(!progress.Unchanged(scene),"additional line counts as progress");
+        progress = {};
+        Check(!progress.Unchanged(scene),"dialogue reset forgets last subtitle");
+        for (int i=0; i<3; ++i)
+        {
+            auto animated=scene.clone();
+            cv::rectangle(animated,{290+i*30,550,5,100},cv::Scalar(255),cv::FILLED);
+            const bool stable=progress.Unchanged(animated);
+            if(i==2) Check(stable,"moving highlights do not suppress background retry forever");
+        }
         Check(IsEnterWord(L"Enter") && IsEnterWord(L"[ENTER]"), "case and prompt decoration normalization");
         Check(!IsEnterWord(L"Center") && !IsEnterWord(L"Entered"), "scene words do not match Enter");
         State d;

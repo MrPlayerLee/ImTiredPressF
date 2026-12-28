@@ -3,6 +3,7 @@
 #include "Common_OpenCV.h"
 #include "Common.h"
 #include "DialogueDetection.h"
+#include "DialogueProgress.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Ocr.h>
@@ -15,6 +16,8 @@ namespace Vision { extern winrt::Windows::Media::Ocr::OcrEngine g_ocrEngine; ext
 namespace
 {
     DialogueDetection::State detection;
+    DialogueDetection::Progress progress;
+    bool unchanged = false;
 
     struct SampleContext
     {
@@ -63,6 +66,8 @@ namespace Vision
     void ResetDetection()
     {
         detection = {};
+        progress = {};
+        unchanged = false;
         g_detected = false;
         g_score = 0.5;
     }
@@ -114,6 +119,8 @@ namespace Vision
             }
             g_score = detection.Observe(enter, GetTickCount64());
             g_detected = g_score == 1.0;
+            if (!g_detected) progress = {};
+            unchanged = g_detected && progress.Unchanged(frame);
             return;
         }
         catch (const winrt::hresult_error& error) { context.Report("WinRT", error.code()); }
@@ -125,6 +132,7 @@ namespace Vision
     }
 
     bool IsDetected() { return g_detected; }
+    bool DialogueUnchanged() { return unchanged; }
     double GetScore() { return g_score; }
     cv::Point GetMatchPoint() { return g_matchPoint; }
 }

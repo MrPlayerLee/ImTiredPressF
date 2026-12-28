@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "../shared/Diagnostics.h"
 #include "FocusController.h"
+#include "CursorGuard.h"
 class TargetWindowInput final : public FocusPlatform
     {
     public:
@@ -99,31 +100,70 @@ class TargetWindowInput final : public FocusPlatform
                 // Some targets deny process access. PID/TID checks remain
                 // active even when an optional lifetime handle is unavailable.
                 process = OpenProcess(SYNCHRONIZE, FALSE, targetPid);
-            owner = Foreground();
-            lastOther = owner != w ? owner : nullptr;
-            haveBaseline = GetClipCursor(&baseline) != FALSE;
-            haveGameRect = GetWindowRect(w, &gameRect) != FALSE;
-            // A foreground game's existing clip must not become another app's baseline.
-            if (owner == w) haveBaseline = false;
+            lastOther = Foreground();
+            if (lastOther == w) lastOther = nullptr;
         }
-        void Guard(HWND w) override
+        bool PrepareBackground(HWND w) override
         {
-            HWND foreground = Foreground();
-            if (!tracked || !foreground || foreground == w) return;
-            RECT current{};
-            if (!GetClipCursor(&current)) return;
-            if (haveBaseline && EqualRect(&current, &baseline)) return;
-            if (Valid(w)) haveGameRect = GetWindowRect(w, &gameRect) != FALSE;
-            // Windows exposes no clip owner. Only touch a changed restrictive
-            // rectangle contained in this game's bounds during our activation.
-            if (!haveGameRect || current.left < gameRect.left || current.top < gameRect.top ||
-                current.right > gameRect.right || current.bottom > gameRect.bottom) return;
+            Guard(w);
+            owner = nullptr;
+            const HWND foreground = Foreground();
+            if (!foreground || foreground == w || !Valid(w) || MouseBusy() ||
+                !GetClipCursor(&baseline) || !ReadCursor(previous) ||
+                CursorGuard::RecentInput(previous)) return false;
+            // Never override a deliberate restriction in another application.
             RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
             desktop.right = desktop.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
             desktop.bottom = desktop.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if (EqualRect(&current, &desktop)) return;
-            if (Foreground() != foreground) return;
-            ClipCursor(haveBaseline && foreground == owner ? &baseline : nullptr);
+            if (!EqualRect(&desktop, &baseline) || Foreground() != foreground) return false;
+            ITPF_DIAG("input.background short activation", 0);
+            if (!ReadCursor(previous) || CursorGuard::RecentInput(previous) || MouseBusy()) return false;
+            owner = foreground;
+            havePoint = true;
+            armedAt = previous.time;
+            return true;
+        }
+        void Guard(HWND w) override
+        {
+            if (!owner) return;
+            if (!tracked || Foreground() != owner || !Valid(w) || Now() - armedAt > 2000)
+            { owner = nullptr; return; }
+            RECT clip{}, window{}, client{};
+            CursorGuard::Sample sample;
+            if (!GetClipCursor(&clip) || !GetWindowRect(w, &window) ||
+                !GetClientRect(w, &client) || IsRectEmpty(&client) || !ReadCursor(sample))
+            { havePoint = false; return; }
+            POINT origin{};
+            if (!ClientToScreen(w, &origin)) { havePoint = false; return; }
+            OffsetRect(&client, origin.x, origin.y);
+            const bool restricted = !EqualRect(&clip, &baseline);
+            if (restricted)
+            {
+                RECT check{};
+                if (!CursorGuard::GameClip(clip, client, window) || Foreground() != owner ||
+                    !GetClipCursor(&check) || !EqualRect(&clip, &check) || !ClipCursor(nullptr))
+                { havePoint = false; return; }
+                ITPF_DIAG("input.background game clip released", 0);
+            }
+            const bool busy = MouseBusy();
+            if (!busy && havePoint && CursorGuard::ForcedMove(previous, sample, client, window,
+                                                              restricted ? &clip : nullptr))
+            {
+                // Check again immediately before touching the shared pointer.
+                CursorGuard::Sample check;
+                RECT current{};
+                if (GetClipCursor(&current) && EqualRect(&current, &baseline) &&
+                    ReadCursor(check) && check.inputTime == sample.inputTime &&
+                    check.time - previous.time <= 100 && check.point.x == sample.point.x &&
+                    check.point.y == sample.point.y && Foreground() == owner && !MouseBusy() &&
+                    SetCursorPos(previous.point.x, previous.point.y))
+                {
+                    sample.point = previous.point;
+                    ITPF_DIAG("input.background cursor jump restored", 0);
+                }
+            }
+            previous = sample;
+            havePoint = !busy;
         }
         void Untrack() override
         {
@@ -132,6 +172,7 @@ class TargetWindowInput final : public FocusPlatform
             target = nullptr;
             targetPid = targetTid = 0;
             tracked = false;
+            owner = nullptr;
         }
     private:
         const wchar_t*& inputError;
@@ -141,7 +182,23 @@ class TargetWindowInput final : public FocusPlatform
         DWORD lastSendError = ERROR_SUCCESS;
         HWND owner = nullptr;
         HWND lastOther = nullptr;
-        RECT baseline{}, gameRect{};
-        bool tracked = false, haveBaseline = false, haveGameRect = false;
+        RECT baseline{};
+        CursorGuard::Sample previous{};
+        ULONGLONG armedAt = 0;
+        bool tracked = false, havePoint = false;
+        static bool ReadCursor(CursorGuard::Sample& sample)
+        {
+            LASTINPUTINFO input{sizeof(input)};
+            if (!GetLastInputInfo(&input) || !GetCursorPos(&sample.point)) return false;
+            sample.inputTime = input.dwTime;
+            sample.time = GetTickCount64();
+            return true;
+        }
+        static bool MouseBusy()
+        {
+            return (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+                    GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1) |
+                    GetAsyncKeyState(VK_XBUTTON2)) & 0x8000;
+        }
 };
 

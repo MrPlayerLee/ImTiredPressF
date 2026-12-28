@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -120,6 +121,17 @@ def tests(binaries):
         publish(binaries,package,FILES,True)
         run(sys.executable,ROOT/"tests/no_mcp.py",package)
         run(sys.executable,ROOT/"tests/single_instance.py",package)
+        # Windows may briefly retain an image mapping after the last client
+        # exits. Retry only the private fixture files, before TemporaryDirectory
+        # mistakes a locked executable for a directory on Python 3.10.
+        for name in FILES:
+            for attempt in range(21):
+                try:
+                    (package/name).unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    if attempt == 20: raise
+                    time.sleep(0.1)
 
 def package_zip(folder,archive):
     with tempfile.NamedTemporaryFile(dir=archive.parent,delete=False) as f: temp=Path(f.name)

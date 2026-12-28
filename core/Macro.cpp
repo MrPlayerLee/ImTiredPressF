@@ -8,6 +8,7 @@
 namespace
 {
     std::atomic<UINT_PTR> generation{ 1 };
+    constexpr LPARAM Ongoing = 2, Unchanged = 3;
     bool closing = false;
     bool startRequested = false;
     bool inputAllowed = false;
@@ -78,19 +79,19 @@ void HandleMacroSample(WPARAM token, LPARAM sample)
                                   : L"상태 : 화면 캡처/OCR 실패 - 입력 중지";
         return;
     }
-    displayedScore = static_cast<double>(sample) / 2.0;
+    displayedScore = sample == Unchanged ? 1.0 : static_cast<double>(sample) / 2.0;
     if (sample == 0)
     {
         StopMacro();
         return;
     }
-    inputAllowed = sample == 2;
+    inputAllowed = sample == Ongoing || sample == Unchanged;
     if (!inputAllowed)
         pulse.Stop();
     else if (pulse.CanPulse())
     {
         inputError = nullptr;
-        pulse.Begin(g_gameHwnd.load());
+        pulse.Begin(g_gameHwnd.load(), sample == Unchanged);
     }
 }
 
@@ -168,7 +169,8 @@ DWORD WINAPI MacroThread(LPVOID)
                 else
                 {
                     Vision::Update(game);
-                    sample = static_cast<LPARAM>(Vision::GetScore() * 2.0);
+                    sample = Vision::DialogueUnchanged() ? Unchanged :
+                        static_cast<LPARAM>(Vision::GetScore() * 2.0);
                 }
             }
             catch (...) { ITPF_DIAG("macro.vision exception",0); sample = -2; }

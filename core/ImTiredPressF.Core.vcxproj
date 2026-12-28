@@ -20,7 +20,9 @@
     <ClCompile Include="Vision_Update.cpp" />
     <ClInclude Include="Common.h" />
     <ClInclude Include="Common_OpenCV.h" />
+    <ClInclude Include="CursorGuard.h" />
     <ClInclude Include="DialogueDetection.h" />
+    <ClInclude Include="DialogueProgress.h" />
     <ClInclude Include="FocusController.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="OverlayLayout.h" />

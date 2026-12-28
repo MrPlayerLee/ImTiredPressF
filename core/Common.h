@@ -66,7 +66,7 @@ void CloseMacro();
 const wchar_t* MacroStatus();
 enum class MacroIndicator { Stopped, Ready, Working };
 MacroIndicator GetMacroIndicator();
-namespace Vision { void ResetDetection(); }
+namespace Vision { void ResetDetection(); bool DialogueUnchanged(); }
 
 bool CanStart();
 bool CanStop();

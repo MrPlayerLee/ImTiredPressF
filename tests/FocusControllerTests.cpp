@@ -12,13 +12,14 @@ struct Fake : FocusPlatform
 {
     HWND foreground=editor;
     bool valid=true, failUp=false, failNotify=false, failDown=false;
-    bool switchDuringNotify=false;
+    bool switchDuringNotify=false, busy=false;
     int releases=0, tracks=0, untracks=0;
     ULONGLONG now = 0;
     ULONGLONG Now() override { return now; }
     std::vector<std::string> events;
     HWND Foreground() override {return foreground;}
     bool Valid(HWND w) override {return w==game && valid;}
+    bool PrepareBackground(HWND w) override { return w==game && !busy; }
     bool Notify(HWND w,bool active) override {
         Check(w==game,"notification target"); events.push_back(active?"active":"inactive");
         if (switchDuringNotify) foreground=third;
@@ -37,94 +38,108 @@ struct Fake : FocusPlatform
 };
 void Settle(FocusController& c, Fake& f) { f.now += 1000; for(int i=0;i<12;++i)c.Tick(false); }
 #include "MessageTransportTests.h"
+
+bool Retry(FocusController& c, Fake& f)
+{
+    Check(c.Begin(game,true),"start with ordinary F");
+    f.now+=30; c.Tick(true);
+    Check(f.events.back()=="up" && c.CanPulse(),"plain F completed");
+    f.now+=500;
+    return c.Begin(game,true);
+}
+void TestCursor()
+{
+    using namespace CursorGuard;
+    RECT client{0,0,1920,1080}, window{-8,-31,1928,1088};
+    RECT center{960,540,961,541}, unrelated{1,2,500,400};
+    Sample left{{-820,350},31,100}, right{{2750,400},31,100}, jump{{960,540},31,130};
+    Check(RecentInput({{},0xfffffff0,0x100000010ULL}),"recent user input across tick wrap");
+    Check(!RecentInput(left),"quiet gap permits background retry");
+    Check(GameClip(center,client,window) && GameClip(window,client,window),"game center and window clips");
+    Check(!GameClip(unrelated,client,window),"leave unrelated clips alone");
+    Check(ForcedMove(left,jump,client,window,nullptr),"snap from left display");
+    Check(ForcedMove(right,jump,client,window,&center),"snap from right display");
+    Check(ForcedMove(left,{{0,350},31,130},client,window,&client),"left edge clamp");
+    Check(ForcedMove(right,{{1919,400},31,130},client,window,&client),"right edge clamp");
+    Check(!ForcedMove(left,{{0,350},31,130},client,window,nullptr),"edge alone is not a clamp");
+    Check(!ForcedMove(left,{{0,351},31,130},client,window,&client),"different clamp coordinate");
+    Check(!ForcedMove(left,{{960,540},32,130},client,window,&center),"physical input wins");
+    Check(!ForcedMove(left,{{960,540},31,201},client,window,nullptr),"stale point ignored");
+    Check(!ForcedMove({{25,25},31,110},jump,client,window,nullptr),"inside game ignored");
+    Check(!ForcedMove(left,{{930,510},31,130},client,window,nullptr),"ordinary motion ignored");
+}
+
 int main()
 {
+    TestCursor();
     {
-        Fake f; FocusController c(f); Check(c.Begin(game),"start background");
-        f.now = 30; c.Tick(true); Check(c.CanPulse() && c.Busy(),"active session between pulses");
-        Check(f.events==std::vector<std::string>{"active","down","up"},"no deactivation per pulse");
-        c.Begin(game); c.Stop(); Settle(c, f);
-        Check(f.events==std::vector<std::string>{"active","down","up","active","down","up","inactive","inactive"},"ordered background stop");
-        Check(f.foreground==editor && !c.Busy(),"editor remains foreground");
+        Fake f; FocusController c(f);
+        for(int i=0;i<10;++i) {
+            Check(c.Begin(game,false),"changing dialogue still gets F");
+            f.now+=30; c.Tick(true);
+        }
+        f.busy=true; c.Begin(game,true); c.Stop();
+        Check(f.events.size()==22 && f.releases==0 && !c.Busy(),"no activation or guard while progressing or dragging");
+        for(auto& e:f.events) Check(e=="down" || e=="up","key only");
     }
     {
-        Fake f; f.foreground=game; FocusController c(f); c.Begin(game);c.Stop();Settle(c, f);
-        Check(f.events==std::vector<std::string>{"active","down","up","active","active"},"foreground stop retains active game");
-        Check(f.releases==0,"foreground clip untouched");
+        Fake f; f.foreground=game; FocusController c(f); Retry(c,f); c.Stop();
+        Check(f.events==std::vector<std::string>{"down","up","down","up"} && !f.releases,"foreground stays key only");
     }
     {
-        Fake f;FocusController c(f);c.Begin(game);f.foreground=game;c.Stop();Settle(c, f);
-        Check(f.events.back()=="active","stop uses current not original foreground");
+        Fake f; FocusController c(f); Retry(c,f);
+        f.now+=29; c.Tick(true); Check(c.State()==FocusController::Phase::KeyDown,"minimum hold");
+        f.now+=1; c.Tick(true);
+        Check(c.State()==FocusController::Phase::Ready && f.events==std::vector<std::string>{"down","up","active","down","up","inactive"},
+              "restore immediately after key-up without waiting for OCR stop");
+        c.Begin(game,true); c.Stop(); Settle(c,f);
+        Check(f.events.size()==8 && f.events.back()=="up" && !c.Busy(),"no consecutive activations on static dialogue");
     }
     {
-        Fake f;f.foreground=game;FocusController c(f);c.Begin(game);f.foreground=editor;c.Stop();Settle(c, f);
-        Check(f.events.back()=="inactive" && f.foreground==editor,"foreground to background stop");
+        Fake f; FocusController c(f); Retry(c,f); f.foreground=game; c.Stop();
+        Check(f.events.back()=="active","user returned during pulse");
+        f.foreground=third; c.Tick(false); Settle(c,f);
+        Check(f.events.size()==6 && f.foreground==third,"no delayed activation on app switch");
     }
     {
-        Fake f;FocusController c(f);c.Begin(game);c.Tick(false);Settle(c, f);
-        Check(!c.Busy() && f.events.back()=="inactive","automatic stop cleanup");
-        auto size=f.events.size();c.Tick(true);c.Stop();Check(size==f.events.size(),"stale timer and repeated stop do nothing");
+        Fake f; FocusController c(f); c.Begin(game,false); f.now=30; c.Tick(true);
+        f.foreground=third; c.Begin(game,true); c.Tick(false);
+        Check(f.events.size()==4 && !c.Busy(),"changing foreground requires a new plain attempt");
     }
     {
-        Fake f;FocusController c(f);c.Begin(game);f.failUp=true;c.Stop();
+        Fake f;FocusController c(f);Retry(c,f);f.failUp=true;c.Stop();
         Check(!c.CanPulse() && f.events.back()=="up","failed release blocks new down/deactivation");
         f.failUp=false;c.Tick(false);Settle(c, f);Check(!c.Busy(),"release retry finishes");
     }
     {
-        Fake f;f.failDown=true;FocusController c(f);Check(!c.Begin(game),"down failure");Settle(c, f);
-        Check(f.events==std::vector<std::string>{"active","down","up","inactive","inactive"},"uncertain down gets release");
+        Fake f;f.failDown=true;FocusController c(f);Check(!c.Begin(game,false),"down failure");Settle(c, f);
+        Check(f.events==std::vector<std::string>{"down","up"},"uncertain down gets release");
     }
     {
-        Fake f;f.failNotify=true;FocusController c(f);Check(!c.Begin(game),"activation failure");
+        Fake f;f.failNotify=true;FocusController c(f);Check(!Retry(c,f),"activation failure");
         Check(!c.CanPulse(),"partial activation needs cleanup");f.failNotify=false;c.Tick(false);Settle(c, f);
         Check(!c.Busy(),"partial activation cleanup");
     }
     {
-        Fake f;FocusController c(f);c.Begin(game);f.valid=false;c.Tick(true);
+        Fake f;FocusController c(f);Retry(c,f);f.valid=false;c.Tick(true);
         Check(!c.Busy() && f.untracks==1,"destroyed game releases ownership");
     }
     {
-        Fake f;FocusController c(f);c.Begin(game);c.Stop();f.foreground=game;c.Tick(false);
-        Check(f.events.back()=="active","user foreground change during settling corrected");
-        f.foreground=third;c.Tick(false);Check(f.events.back()=="inactive" && f.foreground==third,"third app preserved");
-        Settle(c, f);Check(!c.Busy(),"bounded settling");
-    }
-    {
-        Fake f; FocusController c(f); c.Begin(game);
-        f.now=1; c.Tick(true); Check(c.State()==FocusController::Phase::KeyDown,"early timer keeps F down");
-        f.now=29; c.Tick(true); Check(c.State()==FocusController::Phase::KeyDown,"minimum hold duration");
-        f.now=30; c.Tick(true); Check(c.State()==FocusController::Phase::Ready,"release at hold deadline");
-        Check(f.events==std::vector<std::string>{"active","down","up"},"hold preserves existing notifications");
-        c.Stop(); Settle(c, f);
-    }
-    {
-        Fake f; FocusController c(f); c.Begin(game);
-        f.now=1; c.Tick(false); Check(c.State()==FocusController::Phase::Settling,"stop releases without waiting for hold deadline");
-        Settle(c, f);
-    }
-    {
-        Fake f; FocusController c(f); c.Begin(game); c.Stop();
-        f.foreground=game; f.failNotify=true; f.switchDuringNotify=true;
-        const int guarded=f.releases;
-        c.Tick(false);
-        Check(f.releases==guarded+1,"failed correction still guards cursor after foreground changes");
-        Check(c.Busy(),"failed correction retains cleanup session");
-        f.failNotify=false; f.switchDuringNotify=false; Settle(c, f);
-    }
-    {
-        Fake f; FocusController c(f); c.Begin(game); c.Stop();
-        for (int i=0; i<100; ++i) c.Tick(false);
-        Check(c.Busy(),"cleanup does not expire by timer count alone");
-        f.now=999; c.Tick(false); Check(c.Busy(),"cleanup lasts one second");
-        f.now=1000; f.failNotify=true; c.Tick(false);
-        Check(c.Busy(),"final reconciliation failure retains cleanup ownership");
+        Fake f; FocusController c(f); Retry(c,f);
+        f.failNotify=true; f.switchDuringNotify=true; f.now+=30; c.Tick(true);
+        Check(!c.CanPulse() && f.events.back()=="inactive","failed restore blocks pulses");
         f.failNotify=false; c.Tick(false);
-        Check(!c.Busy(),"successful reconciliation completes cleanup");
-        Check(c.Begin(game),"new session starts after automatic cleanup");
-        c.Stop(); Settle(c, f);
+        Check(f.events[f.events.size()-2]=="inactive","restore retry does not repeat key-up");
+        Settle(c,f);
     }
     {
-        Fake f; FocusController c(f); c.Begin(game); c.Stop(); Settle(c,f);
+        Fake f; FocusController c(f); Retry(c,f); c.Tick(false);
+        Check(c.State()==FocusController::Phase::Settling && f.events.back()=="inactive","immediate stop releases before hold deadline");
+        const auto n=f.events.size();
+        for(int i=0;i<100;++i)c.Tick(false);
+        f.now+=999; c.Tick(false); Check(c.Busy(),"one second of guard time");
+        f.now+=1; c.Tick(false); c.Stop();
+        Check(f.events.size()==n,"late guard never replays focus messages");
         Check(c.State()==FocusController::Phase::AwaitingReturn && !c.Busy(),"stopped session watches later return without blocking start");
         const auto count=f.events.size(); const auto clips=f.releases;
         f.now+=60000; c.Tick(false);
@@ -139,17 +154,17 @@ int main()
         Check(f.events.size()==repaired,"repair runs once and stops watching");
     }
     {
-        Fake f; f.foreground=game; FocusController c(f); c.Begin(game);
-        f.foreground=editor; f.now=30; c.Tick(true); c.Stop(); Settle(c,f);
-        Check(c.State()==FocusController::Phase::AwaitingReturn,"foreground start and background stop also watches return");
+        Fake f; FocusController c(f); Retry(c,f);
+        f.now+=30; c.Tick(true); c.Stop(); Settle(c,f);
+        Check(c.State()==FocusController::Phase::AwaitingReturn,"background retry and stop also watches return");
         f.foreground=game; c.Tick(false); f.now+=100; c.Tick(false);
         f.foreground=third; f.now+=100; c.Tick(false);
         Check(f.events.back()=="inactive" && c.State()==FocusController::Phase::AwaitingReturn,"AltTab during repair respects new foreground and rearms");
         f.valid=false; c.Tick(false); Check(c.State()==FocusController::Phase::Idle,"game closure discards pending repair");
     }
     {
-        Fake f; FocusController c(f); c.Begin(game); c.Stop(); Settle(c,f);
-        Check(c.CanPulse() && c.Begin(game),"explicit background restart can replace pending return watch");
+        Fake f; FocusController c(f); Retry(c,f); c.Stop(); Settle(c,f);
+        Check(c.CanPulse() && Retry(c,f),"explicit background restart can replace pending return watch");
         c.Stop(); Settle(c,f); f.foreground=game;
         Check(!c.CanPulse(),"new input waits for outstanding foreground repair");
         c.Tick(false); f.now+=100; c.Tick(false); f.failNotify=true; f.now+=100; c.Tick(false);

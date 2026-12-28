@@ -8,6 +8,7 @@ struct FocusPlatform
     virtual ~FocusPlatform() = default;
     virtual HWND Foreground() = 0;
     virtual bool Valid(HWND) = 0;
+    virtual bool PrepareBackground(HWND) = 0;
     virtual bool Notify(HWND, bool active) = 0;
     virtual bool Restore(HWND w) { return Notify(w, Foreground() == w); }
     virtual bool SuspendForReturn(HWND) = 0;
@@ -28,10 +29,11 @@ public:
         (phase == Phase::AwaitingReturn && os.Foreground() != game); }
     Phase State() const { return phase; }
 
-    bool Begin(HWND target)
+    bool Begin(HWND target, bool unchanged)
     {
-        if (!CanPulse() || !os.Valid(target)) return false;
+        if (!CanPulse()) return false;
         if (phase == Phase::AwaitingReturn) Reset();
+        if (!os.Valid(target)) return false;
         if (phase == Phase::Idle)
         {
             game = target;
@@ -39,21 +41,32 @@ public:
             phase = Phase::Ready;
         }
         if (target != game) { Stop(); return false; }
-        if (os.Foreground() != game) needsReturnRepair = true;
-        // Reassert internal activation before each pulse, without foregrounding.
-        if (!os.Notify(game, true)) { Stop(); return false; }
+        // Try plain window keys first. A successful SendMessage only confirms
+        // delivery, so use the next dialogue frame to decide on a short retry.
+        const HWND foreground = os.Foreground();
+        const bool background = foreground && foreground != game;
+        if (background && previousBackground == foreground && unchanged &&
+            os.PrepareBackground(game) && os.Foreground() == foreground)
+        {
+            // Even a timed-out activation may have reached the game.
+            needsReturnRepair = pendingRestore = true;
+            if (!os.Notify(game, true)) { Stop(); return false; }
+            os.Guard(game);
+        }
+        // Always give plain input a chance between two assisted attempts.
+        previousBackground = background && !pendingRestore ? foreground : nullptr;
         held = true; // Timeout may mean key-down was processed: always pair it.
         if (!os.Key(game, true)) { Stop(); return false; }
         keyDownAt = os.Now();
         phase = Phase::KeyDown;
-        os.Guard(game);
+        if (needsReturnRepair) os.Guard(game);
         return true;
     }
 
     void Tick(bool allowInput)
     {
         if (phase == Phase::Idle) return;
-        if (!os.Valid(game)) { os.Guard(game); Reset(); return; }
+        if (!os.Valid(game)) { Reset(); return; }
         if (phase == Phase::AwaitingReturn)
         {
             // No timeout: the user may return minutes after input stopped.
@@ -76,52 +89,35 @@ public:
             else { phase = Phase::AwaitingReturn; returnObserved = false; }
             return;
         }
-        if (os.Foreground() != game) needsReturnRepair = true;
+        if (os.Foreground() != previousBackground) previousBackground = nullptr;
         if (!allowInput && phase != Phase::Settling) Stop();
         else if (phase == Phase::KeyDown && os.Now() - keyDownAt >= 30)
         {
-            if (os.Key(game, false)) { held = false; phase = Phase::Ready; }
-            else phase = Phase::Stopping;
+            phase = Release() ? Phase::Ready : Phase::Stopping;
         }
         else if (phase == Phase::Stopping) Stop();
         else if (phase == Phase::Settling)
         {
-            // Correct notifications if the user changed foreground during cleanup.
-            bool active = os.Foreground() == game;
-            if (active != finalActive)
-            {
-                if (!os.Restore(game)) { os.Guard(game); return; }
-                finalActive = active;
-            }
+            // The last key-up already restored focus. Only watch for a late
+            // cursor lock here, without replaying activation on Alt+Tab.
             os.Guard(game);
             if (os.Now() - settleStarted >= 1000)
             {
-                // One final reconciliation also covers delayed engine activation.
-                if (os.Restore(game))
-                {
-                    os.Guard(game);
-                    if (needsReturnRepair) { phase = Phase::AwaitingReturn; returnObserved = false; }
-                    else Reset();
-                }
+                if (os.Foreground() == game) Reset();
+                else { phase = Phase::AwaitingReturn; returnObserved = false; }
             }
             return;
         }
-        if (Busy()) os.Guard(game);
+        if (Busy() && needsReturnRepair) os.Guard(game);
     }
 
     void Stop()
     {
         if (!Busy() || phase == Phase::Settling || phase == Phase::Recovering) return;
-        if (os.Foreground() != game) needsReturnRepair = true;
         phase = Phase::Stopping;
-        if (!os.Valid(game)) { os.Guard(game); Reset(); return; }
-        if (held)
-        {
-            if (!os.Key(game, false)) { os.Guard(game); return; }
-            held = false;
-        }
-        finalActive = os.Foreground() == game;
-        if (!os.Restore(game)) { os.Guard(game); return; }
+        if (!os.Valid(game)) { Reset(); return; }
+        if (!Release()) { if (needsReturnRepair) os.Guard(game); return; }
+        if (!needsReturnRepair) { Reset(); return; }
         os.Guard(game);
         // Time-based cleanup is stable even when UI timers are delayed.
         settleStarted = os.Now();
@@ -129,16 +125,27 @@ public:
     }
 
 private:
+    bool Release()
+    {
+        if (held && !os.Key(game, false)) return false;
+        held = false;
+        if (pendingRestore && !os.Restore(game)) return false;
+        pendingRestore = false;
+        return true;
+    }
+
     void Reset()
     {
         os.Untrack(); game = nullptr; held = false; phase = Phase::Idle;
+        previousBackground = nullptr; pendingRestore = false;
         needsReturnRepair = false; returnObserved = false; suspended = false;
     }
     FocusPlatform& os;
     HWND game = nullptr;
     Phase phase = Phase::Idle;
     bool held = false;
-    bool finalActive = false;
+    bool pendingRestore = false;
+    HWND previousBackground = nullptr;
     ULONGLONG keyDownAt = 0;
     ULONGLONG settleStarted = 0, returnAt = 0;
     bool needsReturnRepair = false, returnObserved = false, suspended = false;
