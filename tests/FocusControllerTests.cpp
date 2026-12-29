@@ -12,14 +12,14 @@ struct Fake : FocusPlatform
 {
     HWND foreground=editor;
     bool valid=true, failUp=false, failNotify=false, failDown=false;
-    bool switchDuringNotify=false, busy=false;
+    bool switchDuringNotify=false, restricted=false;
     int releases=0, tracks=0, untracks=0;
     ULONGLONG now = 0;
     ULONGLONG Now() override { return now; }
     std::vector<std::string> events;
     HWND Foreground() override {return foreground;}
     bool Valid(HWND w) override {return w==game && valid;}
-    bool PrepareBackground(HWND w) override { return w==game && !busy; }
+    bool PrepareBackground(HWND w) override { return w==game && !restricted; }
     bool Notify(HWND w,bool active) override {
         Check(w==game,"notification target"); events.push_back(active?"active":"inactive");
         if (switchDuringNotify) foreground=third;
@@ -53,8 +53,6 @@ void TestCursor()
     RECT client{0,0,1920,1080}, window{-8,-31,1928,1088};
     RECT center{960,540,961,541}, unrelated{1,2,500,400};
     Sample left{{-820,350},31,100}, right{{2750,400},31,100}, jump{{960,540},31,130};
-    Check(RecentInput({{},0xfffffff0,0x100000010ULL}),"recent user input across tick wrap");
-    Check(!RecentInput(left),"quiet gap permits background retry");
     Check(GameClip(center,client,window) && GameClip(window,client,window),"game center and window clips");
     Check(!GameClip(unrelated,client,window),"leave unrelated clips alone");
     Check(ForcedMove(left,jump,client,window,nullptr),"snap from left display");
@@ -65,7 +63,9 @@ void TestCursor()
     Check(!ForcedMove(left,{{0,351},31,130},client,window,&client),"different clamp coordinate");
     Check(!ForcedMove(left,{{960,540},32,130},client,window,&center),"physical input wins");
     Check(!ForcedMove(left,{{960,540},31,201},client,window,nullptr),"stale point ignored");
-    Check(!ForcedMove({{25,25},31,110},jump,client,window,nullptr),"inside game ignored");
+    Check(ForcedMove({{25,25},31,110},jump,client,window,nullptr),"center jump from overlapping app is a candidate");
+    Check(!ForcedMove({{25,25},30,110},jump,client,window,nullptr),"real movement over game wins");
+    Check(!ForcedMove({{959,540},31,110},jump,client,window,nullptr),"small movement near center ignored");
     Check(!ForcedMove(left,{{930,510},31,130},client,window,nullptr),"ordinary motion ignored");
 }
 
@@ -78,8 +78,8 @@ int main()
             Check(c.Begin(game,false),"changing dialogue still gets F");
             f.now+=30; c.Tick(true);
         }
-        f.busy=true; c.Begin(game,true); c.Stop();
-        Check(f.events.size()==22 && f.releases==0 && !c.Busy(),"no activation or guard while progressing or dragging");
+        f.restricted=true; c.Begin(game,true); c.Stop();
+        Check(f.events.size()==22 && f.releases==0 && !c.Busy(),"preserve an existing clip owned by another app");
         for(auto& e:f.events) Check(e=="down" || e=="up","key only");
     }
     {
@@ -161,6 +161,29 @@ int main()
         f.foreground=third; f.now+=100; c.Tick(false);
         Check(f.events.back()=="inactive" && c.State()==FocusController::Phase::AwaitingReturn,"AltTab during repair respects new foreground and rearms");
         f.valid=false; c.Tick(false); Check(c.State()==FocusController::Phase::Idle,"game closure discards pending repair");
+    }
+    {
+        // Returning early must work both during dialogue and during cleanup.
+        for (bool ended : {false,true}) {
+            Fake f; FocusController c(f); Retry(c,f);
+            f.now+=30; c.Tick(true);
+            if(ended) c.Stop();
+            const auto n=f.events.size();
+            f.foreground=game; f.now+=50;
+            Check(!c.CanPulse(),"block extra F during first return");
+            c.Tick(!ended); f.now+=100; c.Tick(!ended);
+            Check(f.events.back()=="suspend","first return resets stale input before settling expires");
+            f.now+=100; c.Tick(!ended);
+            Check(c.State()==FocusController::Phase::Idle && f.events.back()=="active","one return restores game controls");
+            f.now+=2000; c.Tick(false);
+            Check(f.events.size()==n+2,"no extra F or second repair after return");
+        }
+    }
+    {
+        Fake f; FocusController c(f); Retry(c,f); c.Stop(); Settle(c,f);
+        Check(c.Begin(game,false),"resume after brief pause with a plain key");
+        c.Stop(); Settle(c,f);
+        Check(c.State()==FocusController::Phase::AwaitingReturn,"plain restart preserves earlier repair");
     }
     {
         Fake f; FocusController c(f); Retry(c,f); c.Stop(); Settle(c,f);

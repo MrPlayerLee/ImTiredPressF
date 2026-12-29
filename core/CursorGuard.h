@@ -25,19 +25,41 @@ namespace CursorGuard
         ULONGLONG time{};
     };
 
-    inline bool RecentInput(const Sample& sample)
+    struct DesktopPointer
     {
-        // LASTINPUTINFO uses a 32-bit tick count, including at rollover.
-        return static_cast<DWORD>(sample.time) - sample.inputTime < 64;
-    }
+        static bool GetClip(RECT* clip) { return GetClipCursor(clip) != FALSE; }
+        static bool Unclip() { return ClipCursor(nullptr) != FALSE; }
+        static bool Move(LONG x, LONG y) { return SetCursorPos(x, y) != FALSE; }
+        static bool ReadCursor(Sample& sample)
+        {
+            LASTINPUTINFO input{sizeof(input)};
+            if (!GetLastInputInfo(&input) || !GetCursorPos(&sample.point)) return false;
+            sample.inputTime = input.dwTime;
+            sample.time = GetTickCount64();
+            return true;
+        }
+        static bool MouseBusy()
+        {
+            return (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+                    GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1) |
+                    GetAsyncKeyState(VK_XBUTTON2)) & 0x8000;
+        }
+    };
 
     inline bool ForcedMove(const Sample& before, const Sample& after,
                            const RECT& client, const RECT& window, const RECT* clip)
     {
         if (after.time - before.time > 100 || before.inputTime != after.inputTime ||
-            PtInRect(&window, before.point) || !PtInRect(&window, after.point)) return false;
-        if (const auto center = Center(client);
-            after.point.x == center.x && after.point.y == center.y) return true;
+            !PtInRect(&window, after.point)) return false;
+        const auto center = Center(client);
+        if (after.point.x == center.x && after.point.y == center.y)
+        {
+            // Require a clear jump when another program covers the game.
+            return !PtInRect(&window, before.point) ||
+                before.point.x < center.x - 32 || before.point.x > center.x + 32 ||
+                before.point.y < center.y - 32 || before.point.y > center.y + 32;
+        }
+        if (PtInRect(&window, before.point)) return false;
         if (!clip || !GameClip(*clip, client, window)) return false;
         const auto clamp = [](LONG value, LONG lo, LONG hi) {
             return value < lo ? lo : (value >= hi ? hi - 1 : value);

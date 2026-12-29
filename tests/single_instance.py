@@ -37,8 +37,13 @@ def check(folder, first, second):
         duplicate = subprocess.Popen([folder/second], startupinfo=hidden)
         apps.append(duplicate)
         dialog = window(duplicate, "#32770")
-        label = ui.FindWindowExW(dialog, None, "Static", first+" 가 실행중입니다.")
-        assert label, f"Expected warning identifying {first}"
+        # The top-level HWND can be visible to FindWindowEx before Windows
+        # has finished creating the message box's child controls.
+        deadline = time.monotonic() + 3
+        while not ui.FindWindowExW(dialog, None, "Static", first+" 가 실행중입니다."):
+            if duplicate.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"Expected warning identifying {first} when launching {second}")
+            time.sleep(.03)
         deadline = time.monotonic() + 8
         while duplicate.poll() is None and time.monotonic() < deadline:
             ui.PostMessageW(dialog, 0x10, 0, 0)

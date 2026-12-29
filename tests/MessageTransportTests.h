@@ -13,6 +13,28 @@ namespace TransportTest
     std::vector<UINT> received;
     std::atomic<HWND> window{nullptr};
     std::atomic<HWND> otherWindow{nullptr};
+    // Drive the actual Win32 message path without manipulating the desktop pointer.
+    struct MovingPointer
+    {
+        static inline bool dragging = false;
+        static inline LONG x = 0;
+        static inline DWORD tick = 100;
+        static bool MouseBusy() { return dragging; }
+        static bool ReadCursor(CursorGuard::Sample& sample)
+        {
+            ++tick;
+            sample = {{++x, 85}, tick, tick};
+            return true;
+        }
+        static bool GetClip(RECT* clip)
+        {
+            const LONG left=GetSystemMetrics(SM_XVIRTUALSCREEN), top=GetSystemMetrics(SM_YVIRTUALSCREEN);
+            *clip={left,top,left+GetSystemMetrics(SM_CXVIRTUALSCREEN),top+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+            return true;
+        }
+        static bool Unclip() { Check(false,"unexpected change to mouse clip"); return false; }
+        static bool Move(LONG,LONG) { Check(false,"unexpected cursor reposition"); return false; }
+    };
     LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     {
         if (message == WM_CANCELMODE || message == WM_ACTIVATEAPP || message == WM_NCACTIVATE || message == WM_ACTIVATE || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
@@ -54,6 +76,27 @@ namespace TransportTest
             controller.Stop();
             std::lock_guard<std::mutex> lock(gate);
             Check(received==std::vector<UINT>{WM_KEYDOWN,WM_KEYUP},"first F has no synthetic focus messages");
+            received.clear();
+        }
+        for (LONG x : {-900L, 40L, 2600L})
+        {
+            MovingPointer::x=x;
+            MovingPointer::dragging=x==2600;
+            WindowInput<MovingPointer> moving(error);
+            FocusController controller(moving);
+            Check(controller.Begin(target,false),"initial key during mouse movement");
+            Sleep(40);
+            controller.Tick(true);
+            Check(controller.Begin(target,true),"assisted F without an idle gap");
+            controller.Tick(false); // End detection while the key is held.
+            controller.Stop();
+            controller.Tick(false);
+            Check(GetForegroundWindow()==before,"moving mouse leaves foreground unchanged");
+            Check(MovingPointer::dragging || MovingPointer::x>x+1,"continuous fresh pointer samples");
+            std::lock_guard<std::mutex> lock(gate);
+            Check(received==std::vector<UINT>{WM_KEYDOWN,WM_KEYUP,WM_ACTIVATE,WM_SETFOCUS,
+                WM_KEYDOWN,WM_KEYUP,WM_CANCELMODE,WM_ACTIVATEAPP,WM_NCACTIVATE,WM_ACTIVATE,WM_KILLFOCUS},
+                "motion and dragging permit retry, then end releases F exactly once");
             received.clear();
         }
         Check(transport.Notify(target,true),"real activation message delivery");

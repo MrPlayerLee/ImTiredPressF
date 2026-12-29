@@ -25,14 +25,26 @@ public:
     enum class Phase { Idle, Ready, KeyDown, Stopping, Settling, AwaitingReturn, Recovering };
     explicit FocusController(FocusPlatform& p) : os(p) {}
     bool Busy() const { return phase != Phase::Idle && phase != Phase::AwaitingReturn; }
-    bool CanPulse() const { return phase == Phase::Idle || phase == Phase::Ready ||
-        (phase == Phase::AwaitingReturn && os.Foreground() != game); }
+    bool CanPulse() const { return phase == Phase::Idle ||
+        ((phase == Phase::Ready || phase == Phase::AwaitingReturn) &&
+         (!needsReturnRepair || os.Foreground() != game)); }
     Phase State() const { return phase; }
 
     bool Begin(HWND target, bool unchanged)
     {
         if (!CanPulse()) return false;
-        if (phase == Phase::AwaitingReturn) Reset();
+        if (phase == Phase::AwaitingReturn)
+        {
+            // A new dialogue can start before the user returns. Keep the
+            // pending repair for this same window, even for a plain F.
+            if (target != game || !os.Valid(game)) Reset();
+            else
+            {
+                returnObserved = false;
+                previousBackground = nullptr;
+                phase = Phase::Ready;
+            }
+        }
         if (!os.Valid(target)) return false;
         if (phase == Phase::Idle)
         {
@@ -67,6 +79,14 @@ public:
     {
         if (phase == Phase::Idle) return;
         if (!os.Valid(game)) { Reset(); return; }
+        // A real return can precede the end of dialogue or the end of the
+        // delayed-clip watch. Do not drop the repair at either boundary.
+        if (needsReturnRepair && (phase == Phase::Ready || phase == Phase::Settling) &&
+            os.Foreground() == game)
+        {
+            phase = Phase::AwaitingReturn;
+            returnObserved = false;
+        }
         if (phase == Phase::AwaitingReturn)
         {
             // No timeout: the user may return minutes after input stopped.
@@ -102,10 +122,7 @@ public:
             // cursor lock here, without replaying activation on Alt+Tab.
             os.Guard(game);
             if (os.Now() - settleStarted >= 1000)
-            {
-                if (os.Foreground() == game) Reset();
-                else { phase = Phase::AwaitingReturn; returnObserved = false; }
-            }
+            { phase = Phase::AwaitingReturn; returnObserved = false; }
             return;
         }
         if (Busy() && needsReturnRepair) os.Guard(game);
