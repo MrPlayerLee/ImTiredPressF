@@ -12,14 +12,18 @@ struct Fake : FocusPlatform
 {
     HWND foreground=editor;
     bool valid=true, failUp=false, failNotify=false, failDown=false;
-    bool switchDuringNotify=false, restricted=false;
+    bool switchDuringNotify=false, clipUnavailable=false;
+    int deadlines=0;
     int releases=0, tracks=0, untracks=0;
     ULONGLONG now = 0;
     ULONGLONG Now() override { return now; }
     std::vector<std::string> events;
     HWND Foreground() override {return foreground;}
     bool Valid(HWND w) override {return w==game && valid;}
-    bool PrepareBackground(HWND w) override { return w==game && !restricted; }
+    bool PrepareBackground(HWND w,bool periodic) override {
+        if(periodic) ++deadlines;
+        return w==game && !clipUnavailable;
+    }
     bool Notify(HWND w,bool active) override {
         Check(w==game,"notification target"); events.push_back(active?"active":"inactive");
         if (switchDuringNotify) foreground=third;
@@ -78,9 +82,35 @@ int main()
             Check(c.Begin(game,false),"changing dialogue still gets F");
             f.now+=30; c.Tick(true);
         }
-        f.restricted=true; c.Begin(game,true); c.Stop();
-        Check(f.events.size()==22 && f.releases==0 && !c.Busy(),"preserve an existing clip owned by another app");
+        f.clipUnavailable=true; c.Begin(game,true); c.Stop();
+        Check(f.events.size()==22 && f.releases==0 && !c.Busy(),"no synthetic focus without a valid clip snapshot");
         for(auto& e:f.events) Check(e=="down" || e=="up","key only");
+    }
+    for (bool switchApps : {false,true}) {
+        Fake f; FocusController c(f);
+        for(int i=0;i<30;++i) {
+            if(switchApps) f.foreground=(i%2)?editor:third;
+            Check(c.Begin(game,false),"moving subtitles still get one pulse per positive sample");
+            f.now+=30; c.Tick(true);
+            Check(f.deadlines==(i+1)/3,"assisted attempt on third changing sample, even across app switches");
+            f.now+=470; c.Tick(true);
+        }
+        Check(f.events.size()==80,"30 key pairs with 10 bounded activation pairs");
+        c.Stop(); Settle(c,f);
+        const auto n=f.events.size();
+        f.now+=60000; c.Tick(false);
+        Check(f.events.size()==n,"end never generates a delayed F");
+    }
+    {
+        Fake f; FocusController c(f); c.Begin(game,false);
+        f.now=30; c.Tick(true); f.now=999; c.Begin(game,false);
+        Check(!f.deadlines,"no early assisted input on changing samples");
+        f.now=1050; c.Tick(false);
+        Check(!f.deadlines && f.events.back()=="up","end candidate cancels deadline");
+        f.now+=10000; c.Tick(true);
+        Check(f.events.size()==4,"a timer alone cannot deliver a retry");
+        Check(c.Begin(game,false) && !f.deadlines,"fresh dialogue starts with a plain key");
+        c.Stop();
     }
     {
         Fake f; f.foreground=game; FocusController c(f); Retry(c,f); c.Stop();

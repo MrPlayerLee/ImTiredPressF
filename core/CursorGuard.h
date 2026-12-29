@@ -28,7 +28,7 @@ namespace CursorGuard
     struct DesktopPointer
     {
         static bool GetClip(RECT* clip) { return GetClipCursor(clip) != FALSE; }
-        static bool Unclip() { return ClipCursor(nullptr) != FALSE; }
+        static bool RestoreClip(const RECT* area) { return ClipCursor(area) != FALSE; }
         static bool Move(LONG x, LONG y) { return SetCursorPos(x, y) != FALSE; }
         static bool ReadCursor(Sample& sample)
         {

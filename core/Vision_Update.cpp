@@ -79,9 +79,16 @@ namespace Vision
         {
             if (!g_ocrInitialized) throw std::runtime_error("OCR unavailable");
             cv::Mat frame;
+            bool blank = false;
             context.stage = "capture";
-            if (!Capture::CaptureClient(hwnd, frame) || frame.empty())
+            if (!Capture::CaptureClient(hwnd, frame, &blank) || frame.empty())
                 throw std::runtime_error("Capture failed");
+            if (blank)
+            {
+                ITPF_DIAG("vision.blank frame; input paused", 0);
+                ResetDetection();
+                return;
+            }
             context.frame = frame.size();
             context.stage = "crop";
             // Preserve the existing bottom-left client-area search region.

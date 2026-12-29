@@ -65,9 +65,10 @@ namespace
 
 namespace Capture
 {
-    bool CaptureClient(HWND hwnd, cv::Mat& outputImage)
+    bool CaptureClient(HWND hwnd, cv::Mat& outputImage, bool* blank)
     {
         outputImage.release();
+        if (blank) *blank = false;
         if (!hwnd || !IsWindow(hwnd)) { ITPF_DIAG("capture.invalid window", ERROR_INVALID_WINDOW_HANDLE); return false; }
         RECT rect{};
         if (!GetClientRect(hwnd, &rect)) { ITPF_DIAG("capture.GetClientRect",GetLastError());return false; }
@@ -83,22 +84,33 @@ namespace Capture
         if (!resources.memoryDC) { ITPF_DIAG("capture.CreateCompatibleDC",GetLastError());return false; }
         resources.bitmap = CreateCompatibleBitmap(resources.windowDC, width, height);
         if (!resources.bitmap) { ITPF_DIAG("capture.CreateCompatibleBitmap",GetLastError());return false; }
-        resources.previous = SelectObject(resources.memoryDC, resources.bitmap);
-        if (!resources.previous || resources.previous == HGDI_ERROR) { ITPF_DIAG("capture.SelectObject",GetLastError());return false; }
-        resources.selected = true;
-
-        // Preserve the existing backend order and client-area coordinates.
-        BOOL success = PrintWindow(hwnd, resources.memoryDC, PW_CLIENTONLY);
-        if (!success)
+        // Some windows acknowledge WM_PRINT without drawing anything. Never
+        // interpret an untouched bitmap as an absent end-of-dialogue prompt.
+        // Each attempt targets this HWND, even when another window covers it.
+        bool gotFrame = false;
+        for (int pass = 0; pass < 3; ++pass)
         {
-            ITPF_DIAG("capture.PrintWindow failed; trying BitBlt", GetLastError());
-            success = BitBlt(resources.memoryDC, 0, 0, width, height,
-                             resources.windowDC, 0, 0, SRCCOPY);
+            resources.previous = SelectObject(resources.memoryDC, resources.bitmap);
+            if (!resources.previous || resources.previous == HGDI_ERROR)
+            { ITPF_DIAG("capture.SelectObject",GetLastError()); return false; }
+            resources.selected = true;
+            if (!PatBlt(resources.memoryDC, 0, 0, width, height, BLACKNESS)) return false;
+            const BOOL ok = pass == 2
+                ? BitBlt(resources.memoryDC, 0, 0, width, height, resources.windowDC, 0, 0, SRCCOPY)
+                : PrintWindow(hwnd, resources.memoryDC, PW_CLIENTONLY | (pass == 1 ? PW_RENDERFULLCONTENT : 0));
+            if (!ok) { ITPF_DIAG("capture.window render failed",GetLastError()); }
+            if (!resources.Deselect()) return false;
+            if (!ok || !ConvertBitmapToMat(resources.windowDC, resources.bitmap, width, height, outputImage))
+                continue;
+            gotFrame = true;
+            double low, high;
+            cv::minMaxLoc(outputImage, &low, &high);
+            if (high <= low) continue;
+            if (pass == 1) { ITPF_DIAG("capture.recovered full content", 0); }
+            if (pass == 2) { ITPF_DIAG("capture.recovered window DC", 0); }
+            return true;
         }
-
-        if(!success){ ITPF_DIAG("capture.PrintWindow and BitBlt failed",GetLastError()); }
-        if (!resources.Deselect() || !success) return false;
-        return ConvertBitmapToMat(resources.windowDC, resources.bitmap, width, height,
-                                  outputImage) && !outputImage.empty();
+        if (blank) *blank = gotFrame;
+        return gotFrame;
     }
 }

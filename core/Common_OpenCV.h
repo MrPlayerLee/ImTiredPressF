@@ -30,7 +30,7 @@ namespace Capture
 
     bool CaptureClient(
         HWND hwnd,
-        cv::Mat& outputImage);
+        cv::Mat& outputImage, bool* blank = nullptr);
 }
 
 //=========================================================

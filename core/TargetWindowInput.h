@@ -29,10 +29,12 @@ class WindowInput final : public FocusPlatform
             }
             DWORD_PTR result = 0;
             SetLastError(ERROR_SUCCESS);
+            // Allow a slow background frame. Never retry a timed-out down
+            // here: the window may already have processed the message.
             bool ok = SendMessageTimeoutW(w, message, wp, lp,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 100, &result) != 0;
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 200, &result) != 0;
             lastSendError = ok ? ERROR_SUCCESS : GetLastError();
-            if (!ok) { ITPF_DIAG("input.SendMessageTimeout",lastSendError); }
+            if (!ok) ReportFailure(message, wp, lastSendError);
             if (!ok) inputError = L"상태 : 게임 메시지 응답 실패 / 정리 재시도";
             return ok;
         }
@@ -104,19 +106,26 @@ class WindowInput final : public FocusPlatform
             lastOther = Foreground();
             if (lastOther == w) lastOther = nullptr;
         }
-        bool PrepareBackground(HWND w) override
+        bool PrepareBackground(HWND w, bool periodic) override
         {
             Guard(w);
             owner = nullptr;
             const HWND foreground = Foreground();
-            if (!foreground || foreground == w || !Valid(w) || !Pointer::GetClip(&baseline))
+            if (!foreground || foreground == w || !Valid(w)) return false;
+            if (!Pointer::GetClip(&baseline) || IsRectEmpty(&baseline))
+            {
+                ITPF_DIAG("input.background skipped clip unavailable", GetLastError());
                 return false;
-            // Never override a deliberate restriction in another application.
-            RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
+            }
+            // Preserve a deliberate restriction. A confined pointer in the
+            // foreground app should not prevent a message to the game.
+            desktop = {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
             desktop.right = desktop.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
             desktop.bottom = desktop.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if (!EqualRect(&desktop, &baseline) || Foreground() != foreground) return false;
-            ITPF_DIAG("input.background short activation", 0);
+            confined = !EqualRect(&desktop, &baseline);
+            if (Foreground() != foreground) return false;
+            if (periodic) { ITPF_DIAG("input.background short activation reason=deadline", 0); }
+            else { ITPF_DIAG("input.background short activation reason=unchanged", 0); }
             owner = foreground;
             armedAt = Now();
             // Pointer activity affects only permission to undo a warp. Never
@@ -142,10 +151,20 @@ class WindowInput final : public FocusPlatform
             if (restricted)
             {
                 RECT check{};
-                if (!CursorGuard::GameClip(clip, client, window) || Foreground() != owner ||
-                    !Pointer::GetClip(&check) || !EqualRect(&clip, &check) || !Pointer::Unclip())
+                // Drop the old baseline if the foreground app released or
+                // changed its own restriction. Never restore it on a later tick.
+                if (EqualRect(&clip, &desktop) || !CursorGuard::GameClip(clip, client, window))
+                { owner = nullptr; return; }
+                if (!Pointer::GetClip(&check) || !EqualRect(&clip, &check) || Foreground() != owner)
                 { havePoint = false; return; }
-                ITPF_DIAG("input.background game clip released", 0);
+                if (!Pointer::RestoreClip(confined ? &baseline : nullptr))
+                {
+                    ITPF_DIAG("input.background clip restore failed", GetLastError());
+                    havePoint = false;
+                    return;
+                }
+                if (confined) { ITPF_DIAG("input.background previous clip restored", 0); }
+                else { ITPF_DIAG("input.background game clip released", 0); }
             }
             if (!haveSample) { havePoint = false; return; }
             if (havePoint && CursorGuard::ForcedMove(previous, sample, client, window,
@@ -181,6 +200,25 @@ class WindowInput final : public FocusPlatform
             owner = nullptr;
         }
     private:
+        static void ReportFailure(UINT message, WPARAM wp, DWORD code)
+        {
+            // Rate-limit each stage independently. A focus failure should
+            // never hide a failed key release in the same diagnostic interval.
+            switch (message)
+            {
+            case WM_KEYDOWN: ITPF_DIAG("input.SendMessageTimeout WM_KEYDOWN", code); break;
+            case WM_KEYUP: ITPF_DIAG("input.SendMessageTimeout WM_KEYUP", code); break;
+            case WM_SETFOCUS: ITPF_DIAG("input.SendMessageTimeout WM_SETFOCUS", code); break;
+            case WM_KILLFOCUS: ITPF_DIAG("input.SendMessageTimeout WM_KILLFOCUS", code); break;
+            case WM_ACTIVATE:
+                if (wp == WA_INACTIVE) { ITPF_DIAG("input.SendMessageTimeout WA_INACTIVE", code); }
+                else { ITPF_DIAG("input.SendMessageTimeout WA_ACTIVE", code); }
+                break;
+            case WM_ACTIVATEAPP: ITPF_DIAG("input.SendMessageTimeout WM_ACTIVATEAPP", code); break;
+            case WM_NCACTIVATE: ITPF_DIAG("input.SendMessageTimeout WM_NCACTIVATE", code); break;
+            case WM_CANCELMODE: ITPF_DIAG("input.SendMessageTimeout WM_CANCELMODE", code); break;
+            }
+        }
         const wchar_t*& inputError;
         HWND target = nullptr;
         DWORD targetPid = 0, targetTid = 0;
@@ -188,10 +226,10 @@ class WindowInput final : public FocusPlatform
         DWORD lastSendError = ERROR_SUCCESS;
         HWND owner = nullptr;
         HWND lastOther = nullptr;
-        RECT baseline{};
+        RECT baseline{}, desktop{};
         CursorGuard::Sample previous{};
         ULONGLONG armedAt = 0;
-        bool tracked = false, havePoint = false;
+        bool tracked = false, havePoint = false, confined = false;
 };
 
 using TargetWindowInput = WindowInput<CursorGuard::DesktopPointer>;

@@ -8,7 +8,7 @@ struct FocusPlatform
     virtual ~FocusPlatform() = default;
     virtual HWND Foreground() = 0;
     virtual bool Valid(HWND) = 0;
-    virtual bool PrepareBackground(HWND) = 0;
+    virtual bool PrepareBackground(HWND, bool periodic) = 0;
     virtual bool Notify(HWND, bool active) = 0;
     virtual bool Restore(HWND w) { return Notify(w, Foreground() == w); }
     virtual bool SuspendForReturn(HWND) = 0;
@@ -53,19 +53,24 @@ public:
             phase = Phase::Ready;
         }
         if (target != game) { Stop(); return false; }
-        // Try plain window keys first. A successful SendMessage only confirms
-        // delivery, so use the next dialogue frame to decide on a short retry.
+        // Only a new, positive OCR sample can call Begin. Motion in the
+        // subtitle band cannot tell us whether the game consumed a key.
         const HWND foreground = os.Foreground();
         const bool background = foreground && foreground != game;
-        if (background && previousBackground == foreground && unchanged &&
-            os.PrepareBackground(game) && os.Foreground() == foreground)
+        const auto now = os.Now();
+        const bool stalled = unchanged && previousBackground == foreground;
+        const bool periodic = previousBackground && now - plainSince >= 1000;
+        if (background && previousBackground && (stalled || periodic) &&
+            os.PrepareBackground(game, !stalled) && os.Foreground() == foreground)
         {
             // Even a timed-out activation may have reached the game.
             needsReturnRepair = pendingRestore = true;
             if (!os.Notify(game, true)) { Stop(); return false; }
             os.Guard(game);
         }
-        // Always give plain input a chance between two assisted attempts.
+        // Require a plain pulse between assisted attempts. Switching between
+        // other apps must not keep postponing the deadline indefinitely.
+        if (background && !pendingRestore && !previousBackground) plainSince = now;
         previousBackground = background && !pendingRestore ? foreground : nullptr;
         held = true; // Timeout may mean key-down was processed: always pair it.
         if (!os.Key(game, true)) { Stop(); return false; }
@@ -109,7 +114,7 @@ public:
             else { phase = Phase::AwaitingReturn; returnObserved = false; }
             return;
         }
-        if (os.Foreground() != previousBackground) previousBackground = nullptr;
+        if (os.Foreground() == game) previousBackground = nullptr;
         if (!allowInput && phase != Phase::Settling) Stop();
         else if (phase == Phase::KeyDown && os.Now() - keyDownAt >= 30)
         {
@@ -163,6 +168,7 @@ private:
     bool held = false;
     bool pendingRestore = false;
     HWND previousBackground = nullptr;
+    ULONGLONG plainSince = 0;
     ULONGLONG keyDownAt = 0;
     ULONGLONG settleStarted = 0, returnAt = 0;
     bool needsReturnRepair = false, returnObserved = false, suspended = false;

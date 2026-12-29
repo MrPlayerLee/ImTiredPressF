@@ -13,6 +13,7 @@ namespace TransportTest
     std::vector<UINT> received;
     std::atomic<HWND> window{nullptr};
     std::atomic<HWND> otherWindow{nullptr};
+    std::atomic<DWORD> downDelay{0};
     // Drive the actual Win32 message path without manipulating the desktop pointer.
     struct MovingPointer
     {
@@ -32,11 +33,23 @@ namespace TransportTest
             *clip={left,top,left+GetSystemMetrics(SM_CXVIRTUALSCREEN),top+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
             return true;
         }
-        static bool Unclip() { Check(false,"unexpected change to mouse clip"); return false; }
+        static bool RestoreClip(const RECT*) { Check(false,"unexpected change to mouse clip"); return false; }
         static bool Move(LONG,LONG) { Check(false,"unexpected cursor reposition"); return false; }
+    };
+    struct ConfinedPointer : MovingPointer
+    {
+        static inline RECT original{310,40,450,180}, current=original;
+        static inline int restored=0;
+        static bool GetClip(RECT* clip) { *clip=current; return true; }
+        static bool RestoreClip(const RECT* area)
+        {
+            Check(area && EqualRect(area,&original),"restore exact external clip without unconfined interval");
+            current=*area; ++restored; return true;
+        }
     };
     LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     {
+        if (message == WM_KEYDOWN) Sleep(downDelay.exchange(0));
         if (message == WM_CANCELMODE || message == WM_ACTIVATEAPP || message == WM_NCACTIVATE || message == WM_ACTIVATE || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
             message == WM_KEYDOWN || message == WM_KEYUP)
         {
@@ -76,6 +89,37 @@ namespace TransportTest
             controller.Stop();
             std::lock_guard<std::mutex> lock(gate);
             Check(received==std::vector<UINT>{WM_KEYDOWN,WM_KEYUP},"first F has no synthetic focus messages");
+            received.clear();
+        }
+        for (DWORD delay : {130u,275u})
+        {
+            FocusController controller(transport);
+            downDelay=delay;
+            Check(controller.Begin(target,false)==(delay<200),"bounded wait for a slow background frame");
+            controller.Stop();
+            std::lock_guard<std::mutex> lock(gate);
+            Check(received==std::vector<UINT>{WM_KEYDOWN,WM_KEYUP},"late response never duplicates the key press");
+            received.clear();
+        }
+        {
+            WindowInput<ConfinedPointer> confined(error);
+            FocusController controller(confined);
+            Check(controller.Begin(target,false),"confined first key");
+            Sleep(40);
+            controller.Tick(true);
+            Check(controller.Begin(target,true),"confined background activation");
+            Check(ConfinedPointer::restored==0,"existing clip remains untouched");
+            Check(GetWindowRect(target,&ConfinedPointer::current)!=FALSE,"simulate delayed game clip");
+            confined.Guard(target);
+            Check(ConfinedPointer::restored==1,"game clip replaced with prior app rectangle");
+            ConfinedPointer::current={315,45,420,160};
+            confined.Guard(target);
+            GetWindowRect(target,&ConfinedPointer::current);
+            controller.Stop();
+            Check(ConfinedPointer::restored==1,"a new external clip revokes the old baseline");
+            std::lock_guard<std::mutex> lock(gate);
+            Check(received.size()==11 && received[2]==WM_ACTIVATE && received[4]==WM_KEYDOWN &&
+                  received.back()==WM_KILLFOCUS,"external clip permits one targeted retry and cleanup");
             received.clear();
         }
         for (LONG x : {-900L, 40L, 2600L})

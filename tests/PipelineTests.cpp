@@ -15,20 +15,26 @@ namespace
         if (!condition) { std::cerr << label << '\n'; std::exit(1); }
     }
 
+    bool blankScene=false, changedScene=false;
     LRESULT CALLBACK PaintTest(HWND window, UINT message, WPARAM wp, LPARAM lp)
     {
-        if (message == WM_PRINTCLIENT || message == WM_PRINT)
+        if (message == WM_PRINTCLIENT || message == WM_PRINT || message == WM_PAINT)
         {
             RECT client{};
             GetClientRect(window, &client);
-            HDC dc = reinterpret_cast<HDC>(wp);
+            PAINTSTRUCT paint{};
+            HDC dc = message==WM_PAINT ? BeginPaint(window,&paint) : reinterpret_cast<HDC>(wp);
             HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
             FillRect(dc, &client, red);
             DeleteObject(red);
-            client.top = (client.bottom - client.top) / 2;
-            HBRUSH blue = CreateSolidBrush(RGB(0, 0, 255));
-            FillRect(dc, &client, blue);
-            DeleteObject(blue);
+            if (!blankScene)
+            {
+                client.top = client.bottom / (changedScene ? 3 : 2);
+                HBRUSH blue = CreateSolidBrush(RGB(0, 0, 255));
+                FillRect(dc, &client, blue);
+                DeleteObject(blue);
+            }
+            if (message==WM_PAINT) EndPaint(window,&paint);
             return 0;
         }
         return DefWindowProcW(window, message, wp, lp);
@@ -81,15 +87,42 @@ int main()
     type.lpfnWndProc = PaintTest;
     type.lpszClassName = L"ImTiredPressF_CaptureRegression";
     Check(RegisterClassW(&type) != 0, "register capture window");
-    HWND window = CreateWindowExW(WS_EX_NOACTIVATE, type.lpszClassName, L"Capture test",
-        WS_POPUP, 0, 0, 203, 117, nullptr, nullptr, instance, nullptr);
+    // Exercise real Z-order and repainting off the virtual desktop.
+    const int x=GetSystemMetrics(SM_XVIRTUALSCREEN)-512;
+    constexpr DWORD style=WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW;
+    HWND window = CreateWindowExW(style, type.lpszClassName, L"Capture test",
+        WS_POPUP, x, 0, 203, 117, nullptr, nullptr, instance, nullptr);
     Check(window != nullptr, "create private capture window");
+    ShowWindow(window,SW_SHOWNOACTIVATE);
+    UpdateWindow(window);
     cv::Mat image;
-    Check(Capture::CaptureClient(window, image), "capture drawn client");
+    bool blank=false;
+    Check(Capture::CaptureClient(window, image, &blank) && !blank, "capture drawn client");
     Check(image.cols == 203 && image.rows == 117 && image.type() == CV_8UC1,
           "capture dimensions and grayscale format");
-    // Hidden-window PrintWindow can return success without drawing pixels.
-    // Verify pixel layout with a known DDB, through the production converter.
+    HWND cover=CreateWindowExW(style,L"STATIC",L"Enter",WS_POPUP,x,0,203,117,nullptr,nullptr,instance,nullptr);
+    Check(cover!=nullptr,"create private covering window");
+    for(int width : {50,102,203})
+    {
+        Check(SetWindowPos(cover,HWND_TOP,x,0,width,117,SWP_NOACTIVATE|SWP_SHOWWINDOW)!=FALSE,"cover client");
+        UpdateWindow(cover);
+        cv::Mat actual;
+        Check(Capture::CaptureClient(window,actual,&blank) && !blank &&
+              cv::norm(image,actual,cv::NORM_INF)==0,"cover does not contaminate game image");
+        changedScene=!changedScene;
+        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+        Check(Capture::CaptureClient(window,actual,&blank) && !blank &&
+              cv::norm(image,actual,cv::NORM_INF)>0,"underlying changes remain visible behind cover");
+        image=actual;
+    }
+    blankScene=true;
+    RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+    Check(Capture::CaptureClient(window,image,&blank) && blank,"uniform frame cannot authorize input");
+    blankScene=false;
+    RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+    Check(Capture::CaptureClient(window,image,&blank) && !blank,"valid image resumes behind cover");
+    Check(GetForegroundWindow()==foreground,"covered captures keep the original foreground");
+    // Verify pixel layout with a known DDB through the production converter.
     {
         CaptureResources fixture;
         fixture.windowDC=GetDC(nullptr);
@@ -121,6 +154,12 @@ int main()
     {
         Vision::Update(window);
         Check(Vision::GetScore() >= 0, "capture, preprocess and recognize a private test frame");
+        blankScene=true;
+        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+        Vision::Update(window);
+        Check(Vision::GetScore()==0.5 && !Vision::DialogueUnchanged(),"blank frame resets pending progress");
+        blankScene=false;
+        RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
         Vision::Update(nullptr);
         Check(Vision::GetScore() < 0, "invalid frame pauses detection");
         Vision::Update(window);
@@ -129,6 +168,7 @@ int main()
     }
     else std::cout << "SKIP live OCR: Windows OCR initialization unavailable.\n";
     Vision::Shutdown();
+    DestroyWindow(cover);
     DestroyWindow(window);
     Check(!Capture::CaptureClient(window, image) && image.empty(),
           "destroyed capture target clears previous image");
